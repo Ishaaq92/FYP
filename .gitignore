@@ -1,0 +1,25 @@
+# virtual environment (use whatever your folder is called)
+venv/
+.venv/
+env/
+
+# python junk
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+
+# secrets
+.env
+*.key
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# large or generated data
+data/raw/
+*.csv
+*.parquet
+outputs/
