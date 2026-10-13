@@ -23,3 +23,7 @@ data/raw/
 *.csv
 *.parquet
 outputs/
+*.db
+
+# swaps
+*.swp
