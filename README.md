@@ -1,7 +1,5 @@
 
-	<head>
 		Monte Carlo Pricing Simulations with Different Forecasting Viewership Models
-	</head>
 
 
 <h1>Project Aims</h1>
