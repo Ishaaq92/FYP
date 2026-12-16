@@ -27,3 +27,19 @@ outputs/
 
 # swaps
 *.swp
+
+# SQLite database (never commit)
+Channel.db
+*.sqlite
+*.sqlite3
+
+# more secrets
+.env.*
+*.pem
+credentials*.json
+
+# logs, exports and temp files
+*.log
+*.zip
+supervisor_export/
+zi8npqVd
