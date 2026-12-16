@@ -40,6 +40,16 @@ BANDS = [
 ]
 BAND_MAX = {label: round(TARGET * share) for label, _, _, share in BANDS}
 NICHE_MAX = round(TARGET * 0.20)  # no sub-niche may exceed 20% of the sample
+LOOKBACK_DAYS = 180    # discovery only searches recent uploads (channels are active)
+WINDOW_DAYS = 7        # width of each random search window
+# Free pre-check from channel stats (no extra API calls). Channels whose lifetime
+# average views per video is below this are skipped as "low_lifetime_avg".
+# Heuristic: a fast-growing channel could be missed. Set to 0 to turn it off.
+LIFETIME_AVG_FLOOR = 10_000
+TOP_BAND = BANDS[-1][0]
+# Once the top band is full, huge channels can only be rejected, so don't spend
+# quota measuring them. They're still logged as "skipped_high_subs".
+SKIP_SUBS_WHEN_TOP_FULL = 1_500_000
 
 N_VIDEOS = 20          # videos averaged per channel
 MIN_VIDEOS = 10        # need at least this many eligible videos
@@ -52,22 +62,39 @@ MIN_ENGLISH_SHARE = 0.8
 # query that first found it (approximate, but good enough for balancing).
 NICHES = {
     "note-taking": ["notion setup", "obsidian workflow", "second brain",
-                    "note taking system", "apple notes tips"],
+                    "note taking system", "apple notes tips", "notion templates",
+                    "zettelkasten method", "anki flashcards workflow",
+                    "digital planner ipad", "notion ai workflow"],
     "study": ["study tips", "how to study effectively", "productive study routine",
-              "student productivity", "exam revision methods"],
+              "student productivity", "exam revision methods", "study with me",
+              "active recall", "college productivity", "how to take notes in class",
+              "medical school study tips"],
     "habits": ["building habits", "morning routine productivity",
-               "atomic habits", "habit tracker", "self improvement system"],
+               "atomic habits", "habit tracker", "self improvement system",
+               "bullet journal setup", "journaling routine", "dopamine detox",
+               "5am morning routine", "self discipline"],
     "time-management": ["time management", "weekly planning system",
-                        "to do list method", "time blocking", "prioritisation"],
+                        "to do list method", "time blocking", "prioritisation",
+                        "pomodoro technique", "eisenhower matrix",
+                        "getting things done GTD", "daily planning routine",
+                        "work life balance"],
     "tech-tools": ["productivity apps", "ai tools for productivity",
-                   "mac productivity", "iphone productivity", "desk setup productivity"],
+                   "mac productivity", "iphone productivity", "desk setup productivity",
+                   "chatgpt productivity", "excel tips", "ipad productivity setup"],
     "work-focus": ["deep work", "how to focus", "remote work routine",
-                   "work from home productivity", "avoid procrastination"],
+                   "work from home productivity", "avoid procrastination",
+                   "adhd productivity tips", "productive day in my life",
+                   "software engineer productivity", "freelance productivity",
+                   "focus routine"],
 }
 
 
 # ---- API plumbing -----------------------------------------------------------
 class QuotaExceeded(Exception):
+    pass
+
+
+class NetworkDown(Exception):
     pass
 
 
@@ -80,9 +107,19 @@ class ApiError(Exception):
 
 def api(endpoint, **params):
     params["key"] = os.environ[KEY_NAME]
-    for attempt in range(3):
-        r = requests.get(f"{BASE}/{endpoint}", params=params, timeout=30)
+    r = None
+    for attempt in range(5):
+        try:
+            r = requests.get(f"{BASE}/{endpoint}", params=params, timeout=30)
+        except requests.RequestException:
+            # timeouts / dropped connection (e.g. laptop woke from sleep)
+            r = None
+            wait = 5 * 3 ** attempt  # 5s, 15s, 45s, 135s...
+            print(f"  network problem, retrying in {wait}s...")
+            time.sleep(wait)
+            continue
         if r.status_code == 200:
+            time.sleep(0.1)  # small gap between calls to avoid bursts
             return r.json()
         try:
             errors = r.json().get("error", {}).get("errors", [])
@@ -91,10 +128,24 @@ def api(endpoint, **params):
             reason = ""
         if reason in ("quotaExceeded", "dailyLimitExceeded"):
             raise QuotaExceeded()
+        if endpoint == "search" and (
+                r.status_code == 429
+                or reason in ("rateLimitExceeded", "userRateLimitExceeded")):
+            # the daily cap on search calls (100/day): waiting won't help
+            raise QuotaExceeded()
+        if r.status_code == 429 or reason in ("rateLimitExceeded", "userRateLimitExceeded"):
+            wait = 10 * 3 ** attempt  # 10s, 30s, 90s, 270s...
+            print(f"  rate limited, waiting {wait}s...")
+            time.sleep(wait)
+            continue
         if r.status_code >= 500:
             time.sleep(2 ** attempt)
             continue
         raise ApiError(r.status_code, reason)
+    if r is None:
+        raise NetworkDown()  # still no connection after retries: stop cleanly
+    if r.status_code == 429:
+        raise QuotaExceeded()  # still limited after retries: stop cleanly
     raise ApiError(r.status_code, "server_error")
 
 
@@ -118,9 +169,9 @@ def chunks(seq, n):
 
 # ---- discovery --------------------------------------------------------------
 def discover(query, now):
-    """Search a random 60-day window so repeat queries surface different channels."""
-    end = now - timedelta(days=random.randint(14, 700))
-    start = end - timedelta(days=60)
+    """Search a random recent window so repeat queries surface different channels."""
+    end = now - timedelta(days=random.randint(0, LOOKBACK_DAYS - WINDOW_DAYS))
+    start = end - timedelta(days=WINDOW_DAYS)
     data = api(
         "search", part="snippet", q=query, type="video", maxResults=50,
         relevanceLanguage="en", order="date",
@@ -262,7 +313,10 @@ def main():
             open_niches = [n for n in NICHES if niche_n[n] < NICHE_MAX]
             if not open_niches:
                 break
-            niche = random.choice(open_niches)
+            # favour emptier niches, but not exclusively (a low-yield niche
+            # shouldn't eat the whole quota)
+            niche = random.choices(
+                open_niches, weights=[NICHE_MAX - niche_n[n] for n in open_niches])[0]
             query = random.choice(NICHES[niche])
             now = datetime.now(timezone.utc)
             new_ids = [i for i in discover(query, now) if i not in seen]
@@ -274,6 +328,23 @@ def main():
                 for ch in items:
                     cid = ch["id"]
                     seen.add(cid)
+                    subs = ch["statistics"].get("subscriberCount")
+                    if (band_n[TOP_BAND] >= BAND_MAX[TOP_BAND]
+                            and subs and int(subs) > SKIP_SUBS_WHEN_TOP_FULL):
+                        log(conn, cid, 0, "skipped_high_subs", None, niche)
+                        conn.commit()
+                        continue
+                    st = ch["statistics"]
+                    n_videos = int(st.get("videoCount", 0))
+                    total_views = int(st.get("viewCount", 0))
+                    if n_videos < MIN_VIDEOS:
+                        log(conn, cid, 0, "too_few_videos", None, niche)
+                        conn.commit()
+                        continue
+                    if LIFETIME_AVG_FLOOR and total_views / n_videos < LIFETIME_AVG_FLOOR:
+                        log(conn, cid, 0, "low_lifetime_avg", None, niche)
+                        conn.commit()
+                        continue
                     try:
                         reason, stats = screen(ch, fetch_videos(ch), now)
                     except ApiError as e:
@@ -296,7 +367,9 @@ def main():
                             print(f"  + {ch['snippet']['title']} ({band}, avg {stats['avg']:,.0f})")
                     conn.commit()
     except QuotaExceeded:
-        print("Daily API quota used up. Progress is saved; run again tomorrow.")
+        print("Hit the API quota or rate limit. Progress is saved; run again later.")
+    except NetworkDown:
+        print("Lost the network connection. Progress is saved; run again when you're online.")
     finally:
         conn.commit()
         conn.close()
